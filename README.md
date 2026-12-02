@@ -20,9 +20,8 @@ forwards the request to the upstream LiteLLM proxy. **The agent code stays obliv
 
 ## Why a sidecar?
 
-The AgentCert platform needs every LLM request from an agent to carry the
-`experiment_id`, `experiment_run_id`, `agent_id`, `workflow_name` and a
-deterministic `trace_id` so that:
+The AgentCert platform needs LLM requests to carry the experiment run ID,
+agent ID, workflow name, and a deterministic `trace_id` so that:
 
 - Langfuse can group spans into per-experiment traces.
 - The certifier can correlate trace data back to the originating chaos experiment.
@@ -46,12 +45,14 @@ a localhost port; the sidecar rewrites them in flight.
                                 │ ConfigMap (auto-read)  │
                                 │ /etc/agent/metadata/   │
                                 │   NOTIFY_ID            │
+                                │   SESSION_ID           │
                                 │   WORKFLOW_NAME        │
                                 │   WORKFLOW_UID         │
                                 │   AGENT_NAME           │
                                 │   AGENT_ROLE           │
                                 │   AGENT_ID             │
                                 │   AGENT_VERSION        │
+                                │   CURRENT_FAULT_NAME   │
                                 └────────────────────────┘
 ```
 
@@ -59,15 +60,15 @@ a localhost port; the sidecar rewrites them in flight.
 
 ## What the proxy actually does
 
-All of the logic lives in [`proxy.py`](proxy.py) — a single file, ~340 lines, **Python
+All of the logic lives in [`proxy.py`](proxy.py) — a single file, **Python
 stdlib only** (`http.server`, `urllib.request`, `json`, `threading`, `os`).
 
 | Function | What it does |
 |---|---|
 | `main()` | Boots `HTTPServer` on `0.0.0.0:${SIDECAR_PORT}` |
 | `ProxyHandler.do_POST/GET/PUT/DELETE/OPTIONS` | Mirrors every method/header/body to `UPSTREAM_URL` |
-| `_load_context()` | Reads the 7 metadata keys from the ConfigMap mount (or env vars) on every request; merges with the previous request's cache when the `notify_id` matches (guards against transient mount reads) |
-| `_inject_metadata()` | Parses JSON body, merges context into the top-level `metadata` dict, sets `trace_id` (from `notify_id`), `trace_name` (from `workflow_name`), `session_id`, `user_id`, plus agent identity fields; rewrites the request body |
+| `_load_context()` | Reads the nine context keys from the ConfigMap mount (or env vars) on every request; merges with the previous request's cache when the `notify_id` matches (guards against transient mount reads) |
+| `_inject_metadata()` | Parses JSON body, merges context into the top-level `metadata` dict, sets `trace_id` (from `notify_id`), `trace_name` (from `workflow_name`), optional `session_id` and `current_fault_name`, plus agent identity fields; rewrites the request body |
 | `_detect_generation_name()` | Regex over message content classifies each call as `"tool-selection"` or `"llm-analysis"` for cleaner Langfuse spans |
 | `_remember_trace_id()` | Caches the last `trace_id` so log lines emit a clear *"trace switched"* event when experiments change |
 | `_build_context_headers()` | Alternate injection path — emits `X-Experiment-<Key>` HTTP headers instead of touching the body |
@@ -76,13 +77,15 @@ ConfigMap key ↔ Langfuse field mapping:
 
 | ConfigMap key | Langfuse field | Notes |
 |---|---|---|
-| `NOTIFY_ID` | `trace_id` + `experiment_run_id` | Same value emitted under both keys — `trace_id` for Langfuse trace grouping, `experiment_run_id` for certifier `_list_traces()` lookup |
-| `WORKFLOW_NAME` | `trace_name` | Argo workflow display name |
-| `WORKFLOW_UID` | `session_id` | Per-workflow grouping |
-| `AGENT_ID` | `user_id` + body `metadata.agent_id` | Registry UUID |
+| `NOTIFY_ID` | `trace_id` + `metadata.experiment_run_id` + `metadata.notify_id` | Same run ID used for trace grouping and certifier lookup |
+| `SESSION_ID` | `metadata.session_id` | Groups runs in one benchmarking session when supplied |
+| `WORKFLOW_NAME` | `trace_name` + `metadata.workflow_name` | Argo workflow display name |
+| `WORKFLOW_UID` | `metadata.workflow_uid` | Kubernetes workflow UID |
+| `AGENT_ID` | `metadata.agent_id` | Registry UUID |
 | `AGENT_NAME` | body `metadata.agent_name` | Human-readable name |
 | `AGENT_ROLE` | body `metadata.agent_role` | e.g. `flash-agent` / `k8s-agent` |
 | `AGENT_VERSION` | body `metadata.agent_version` | Chart/image version |
+| `CURRENT_FAULT_NAME` | `metadata.current_fault_name` | Current fault, including an empty value between fault windows when the ConfigMap key exists |
 
 ---
 
@@ -162,27 +165,29 @@ mounts).
 
 The sidecar is auto-injected by [`agent-charts/charts/flash-agent`](../agent-charts/charts/flash-agent)
 when `sidecar.enabled=true` in the chart's values. The chart wires the ConfigMap mount,
-sets `SIDECAR_PORT`, and points `UPSTREAM_URL` at
-`http://litellm-proxy.litellm.svc.cluster.local:4000`.
+sets `SIDECAR_PORT`, and uses `sidecar.upstream` for `UPSTREAM_URL`. Its default
+points to the ACE platform LiteLLM service at
+`http://litellm.ace.svc.cluster.local:14000`. If you deploy the standalone
+LiteLLM manifests, set `sidecar.upstream` to
+`http://litellm-proxy.litellm.svc.cluster.local:4000` instead.
 
 ```yaml
 # values.yaml fragment
 sidecar:
   enabled: true
   port:     4001
-  upstreamUrl: http://litellm-proxy.litellm.svc.cluster.local:4000
+  upstream: http://litellm.ace.svc.cluster.local:14000
   injectionMode: openai-metadata
   image:
+    registry: docker.io
     repository: agentcert/agent-sidecar
     tag: latest
-    pullPolicy: Always
+    pullPolicy: IfNotPresent
 ```
 
-To make the agent traffic flow through the sidecar without code changes, either:
-
-- Set the agent's `OPENAI_BASE_URL` (or equivalent) to `http://localhost:4001/v1`.
-- Or apply a service-mesh / iptables rewrite redirecting `:4000` egress to `:4001` on
-  the same pod (advanced).
+The `flash-agent` chart automatically sets the agent's `OPENAI_BASE_URL` to
+`http://localhost:4001/v1` while the sidecar is enabled. Other agent charts must
+wire their LLM client to the sidecar port themselves.
 
 ---
 

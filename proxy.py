@@ -52,6 +52,9 @@ _CONTEXT_KEYS = (
     "AGENT_ROLE",
     "AGENT_ID",
     "AGENT_VERSION",
+    # DOMAIN_TAG = the agent's domain tag (chart value agent.domainTag). Stamped on every
+    #   call so the certifier can read which quantitative metrics apply from the trace alone.
+    "DOMAIN_TAG",
     # CURRENT_FAULT_NAME = the fault currently injected, written by the
     #   Argo workflow's fault-injection step (kubectl patch on this same
     #   ConfigMap) and cleared on revert. Empty between faults / on traces
@@ -300,6 +303,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 metadata["agent_name"] = context["agent_name"]
             if "agent_version" in context:
                 metadata["agent_version"] = context["agent_version"]
+            if "domain_tag" in context:
+                metadata["domain_tag"] = context["domain_tag"]
             if "agent_role" in context:
                 metadata.setdefault("agent_role", context["agent_role"])
             # agent_platform comes from the agent body (not sidecar context),
